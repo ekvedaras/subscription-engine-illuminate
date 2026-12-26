@@ -7,6 +7,7 @@ namespace EKvedaras\SubscriptionEngineIlluminate;
 use DateTimeImmutable;
 use Illuminate\Contracts\Database\Query\Builder;
 use Illuminate\Database\Connection;
+use Illuminate\Database\MySqlConnection;
 use Illuminate\Database\SQLiteConnection;
 use Illuminate\Support\Collection;
 use Psr\Clock\ClockInterface;
@@ -25,12 +26,14 @@ use Wwwision\SubscriptionEngine\Subscription\Subscriptions;
 use Wwwision\SubscriptionEngine\Subscription\SubscriptionStatus;
 use Wwwision\SubscriptionEngine\Subscription\SubscriptionStatusFilter;
 
-final readonly class IlluminateSubscriptionStore implements SubscriptionStore
+final class IlluminateSubscriptionStore implements SubscriptionStore
 {
+    private int $openTransactions = 0;
+
     public function __construct(
-        public Connection $connection,
-        public string $tableName,
-        public ClockInterface $clock,
+        public readonly Connection $connection,
+        public readonly string $tableName,
+        public readonly ClockInterface $clock,
     ) {
     }
 
@@ -41,19 +44,41 @@ final readonly class IlluminateSubscriptionStore implements SubscriptionStore
 
     public function findByCriteria(SubscriptionCriteria $criteria): Subscriptions
     {
-        return self::toSubscriptions($this->queryByCriteria($criteria)->get());
+        return self::toSubscriptions($this->queryByCriteria($criteria)->orderBy('id')->get());
     }
 
     public function findByCriteriaForUpdate(SubscriptionCriteria $criteria): Subscriptions
     {
-        return self::toSubscriptions($this->queryByCriteria($criteria)->lockForUpdate()->get());
+        return self::toSubscriptions($this->queryByCriteria($criteria)->orderBy('id')->lockForUpdate()->get());
+    }
+
+    /**
+     * MySQL locks every row it reads before sorting, so ordering and locking in one query would claim all matching subscriptions.
+     */
+    public function claimNext(SubscriptionCriteria $criteria): ?Subscription
+    {
+        $candidateIds = $this->queryByCriteria($criteria)->orderBy('position')->orderBy('id')->pluck('id');
+
+        foreach ($candidateIds as $candidateId) {
+            $row = $this->queryByCriteria($criteria)
+                ->where('id', $candidateId)
+                ->lock('for update skip locked')
+                ->first();
+
+            if ($row !== null) {
+                Assert::isInstanceOf($row, stdClass::class);
+
+                return self::fromDatabase($row);
+            }
+        }
+
+        return null;
     }
 
     private function queryByCriteria(SubscriptionCriteria $criteria): Builder
     {
         return $this->connection
             ->table($this->tableName)
-            ->orderBy('id')
             ->when($criteria->ids, function (Builder $query, SubscriptionIds $ids) {
                 $query->whereIn('id', $ids->toStringArray());
             })
@@ -74,6 +99,8 @@ final readonly class IlluminateSubscriptionStore implements SubscriptionStore
 
     public function add(Subscription $subscription): void
     {
+        $this->assertTransactionIsIntact();
+
         $row = self::toDatabase($subscription);
 
         $row['id'] = $subscription->id->value;
@@ -84,6 +111,8 @@ final readonly class IlluminateSubscriptionStore implements SubscriptionStore
 
     public function update(Subscription $subscription): void
     {
+        $this->assertTransactionIsIntact();
+
         $row = self::toDatabase($subscription);
 
         $row['last_saved_at'] = $this->clock->now()->format('Y-m-d H:i:s');
@@ -99,16 +128,60 @@ final readonly class IlluminateSubscriptionStore implements SubscriptionStore
         if ($this->connection instanceof SQLiteConnection) {
             $this->connection->statement('BEGIN EXCLUSIVE');
         } else {
+            if ($this->connection instanceof MySqlConnection && $this->connection->transactionLevel() === 0) {
+                // Under REPEATABLE READ, locking reads also lock gaps in the status index, so a worker changing a status deadlocks with waiting workers.
+                $this->connection->statement('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+            }
             $this->connection->beginTransaction();
         }
+
+        $this->openTransactions++;
     }
 
     public function commit(): void
     {
+        $this->assertTransactionIsIntact();
+
         if ($this->connection instanceof SQLiteConnection) {
             $this->connection->statement('COMMIT');
         } else {
             $this->connection->commit();
+        }
+
+        $this->openTransactions = max(0, $this->openTransactions - 1);
+    }
+
+    public function rollback(): void
+    {
+        $this->openTransactions = max(0, $this->openTransactions - 1);
+
+        if ($this->connection instanceof SQLiteConnection) {
+            $this->connection->statement('ROLLBACK');
+        } else {
+            $this->connection->rollBack();
+        }
+    }
+
+    /**
+     * Writing after the database has ended the transaction would persist a position without the events it stands for.
+     */
+    private function assertTransactionIsIntact(): void
+    {
+        if ($this->openTransactions === 0 || $this->connection instanceof SQLiteConnection) {
+            return;
+        }
+
+        if ($this->connection->transactionLevel() === 0) {
+            throw new RuntimeException('The database connection was lost during the transaction of the subscription store, all its changes are discarded', 1798310401);
+        }
+
+        if ($this->connection instanceof MySqlConnection) {
+            // After a deadlock, PDO reports the transaction as active until the next successful statement.
+            $this->connection->select('SELECT 1');
+        }
+
+        if (!$this->connection->getPdo()->inTransaction()) {
+            throw new RuntimeException('The database has ended the transaction of the subscription store, probably because of a deadlock, all its changes are discarded', 1798310402);
         }
     }
 
